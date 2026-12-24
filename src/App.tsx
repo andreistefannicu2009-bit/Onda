@@ -245,6 +245,7 @@ export const App: React.FC = () => {
   const ephemeralTracksRef = useRef<Record<string, Track>>(ephemeralTracks);
   const autoplayReqSeqRef = useRef<number>(0);
   const autoplayAbortRef = useRef<AbortController | null>(null);
+  const playRequestSeqRef = useRef<number>(0);
   const lastAutoplayFailRef = useRef<Map<string, number>>(new Map());
   const sessionHistoryRef = useRef<
     Array<{ title: string; artist: string; skipped: boolean; completionRatio: number }>
@@ -743,14 +744,16 @@ export const App: React.FC = () => {
     async (uid: string, allowCrossfade = true) => {
       const item = queueRef.current.find((q) => q.uid === uid);
       if (!item) return;
+      const reqSeq = ++playRequestSeqRef.current;
       currentQueueUidRef.current = uid;
       setCurrentQueueUid(uid);
       if (upnpStateRef.current?.connected && upnpStateRef.current.mode === 'direct-file' && castTrackByIdRef.current) {
+        if (reqSeq !== playRequestSeqRef.current) return;
         await castTrackByIdRef.current(item.trackId, 0);
         return;
       }
       const src = await resolveTrackSource(item.trackId, true, snapshotCurrentTrackIdRef.current);
-      if (!src) return;
+      if (!src || reqSeq !== playRequestSeqRef.current) return;
       await engineRef.current?.playTrack({ ...src, queueUid: uid }, allowCrossfade);
     },
     [resolveTrackSource]

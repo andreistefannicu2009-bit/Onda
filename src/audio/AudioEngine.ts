@@ -15,6 +15,8 @@ interface DeckNode {
   rgGain: GainNode | null;
   gain: GainNode | null;
   objectUrl: string | null;
+  sourceUrl: string | null;
+  pauseTimerId: number | null;
   trackId: string | null;
   loaded: boolean;
   leadInSeconds: number;
@@ -205,9 +207,57 @@ export class AudioEngine {
   private preloadedNext: ResolvedTrackSource | null = null;
   private preloadInFlight = false;
   private preloadEpoch = 0;
-  private transitionInFlight = false;
+  private playEpoch = 0;
+  private activeTransitionEpoch: number | null = null;
+  private activeWaitAbort: (() => void) | null = null;
   private lastPreloadCheckForTrackId: string | null = null;
   private autoCrossfadeArmed = false;
+
+  private get transitionInFlight(): boolean {
+    return this.activeTransitionEpoch !== null;
+  }
+
+  private bumpPlayEpoch(): number {
+    this.playEpoch += 1;
+    if (this.activeWaitAbort) {
+      const abort = this.activeWaitAbort;
+      this.activeWaitAbort = null;
+      abort();
+    }
+    return this.playEpoch;
+  }
+
+  private clearDeckPauseTimer(deck: DeckNode): void {
+    if (deck.pauseTimerId !== null) {
+      clearTimeout(deck.pauseTimerId);
+      deck.pauseTimerId = null;
+    }
+  }
+
+  private isRemoteStreamUrl(url?: string | null): boolean {
+    if (!url) return false;
+    if (url.includes('/api/library/')) return false;
+    return (
+      url.includes('/api/tidal/play/') ||
+      url.includes('/api/tidal/stream') ||
+      /^https?:\/\//i.test(url)
+    );
+  }
+
+  private withStreamRefresh(url: string): string {
+    try {
+      const parsed = new URL(url, window.location.origin);
+      parsed.searchParams.set('refresh', '1');
+      parsed.searchParams.set('_t', String(Date.now()));
+      if (/^https?:\/\//i.test(url)) {
+        return parsed.toString();
+      }
+      return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    } catch {
+      const sep = url.includes('?') ? '&' : '?';
+      return `${url}${sep}refresh=1&_t=${Date.now()}`;
+    }
+  }
 
   private rafId: number | null = null;
   private monitorIntervalId: number | null = null;
@@ -238,7 +288,13 @@ export class AudioEngine {
     });
 
     audio.addEventListener('error', () => {
-      if (this.activeDeckId === id && audio.src) {
+      if (
+        this.activeDeckId === id &&
+        audio.src &&
+        !this.isLoading &&
+        !this.transitionInFlight &&
+        this.isPlaying
+      ) {
         this.callbacks.onError('Could not decode this audio file with the browser audio engine.');
         this.isPlaying = false;
         this.isLoading = false;
@@ -253,6 +309,8 @@ export class AudioEngine {
       rgGain: null,
       gain: null,
       objectUrl: null,
+      sourceUrl: null,
+      pauseTimerId: null,
       trackId: null,
       loaded: false,
       leadInSeconds: 0,
@@ -492,17 +550,30 @@ export class AudioEngine {
     }
   }
 
-  private loadFileIntoDeck(deck: DeckNode, source: ResolvedTrackSource): void {
+  private loadFileIntoDeck(
+    deck: DeckNode,
+    source: ResolvedTrackSource,
+    overrideUrl?: string
+  ): void {
+    this.clearDeckPauseTimer(deck);
+    deck.audio.pause();
     this.revokeDeckUrl(deck);
     let srcUrl = '';
-    if (source.file) {
+    if (overrideUrl) {
+      deck.objectUrl = null;
+      deck.sourceUrl = source.file ? null : (source.url || overrideUrl);
+      srcUrl = overrideUrl;
+    } else if (source.file) {
       srcUrl = URL.createObjectURL(source.file);
       deck.objectUrl = srcUrl;
+      deck.sourceUrl = null;
     } else if (source.url) {
       deck.objectUrl = null;
+      deck.sourceUrl = source.url;
       srcUrl = source.url;
     } else {
       deck.objectUrl = null;
+      deck.sourceUrl = null;
       this.callbacks.onError('Missing audio source for playback.');
       return;
     }
@@ -521,25 +592,45 @@ export class AudioEngine {
     deck.audio.load();
   }
 
-  private waitForCanPlay(audio: HTMLAudioElement, timeoutMs = 4500): Promise<void> {
-    if (audio.readyState >= 2) {
-      return Promise.resolve();
+  private waitForCanPlay(
+    audio: HTMLAudioElement,
+    timeoutMs = 4500,
+    isStale?: () => boolean
+  ): Promise<'ready' | 'error' | 'timeout' | 'aborted'> {
+    if (isStale?.()) {
+      return Promise.resolve('aborted');
+    }
+    if (audio.readyState >= 2 && !audio.error) {
+      return Promise.resolve('ready');
+    }
+    if (audio.error) {
+      return Promise.resolve('error');
     }
     return new Promise((resolve) => {
       let settled = false;
-      const done = () => {
+      const settle = (result: 'ready' | 'error' | 'timeout' | 'aborted') => {
         if (settled) return;
         settled = true;
-        audio.removeEventListener('canplay', done);
-        audio.removeEventListener('loadeddata', done);
-        audio.removeEventListener('error', done);
+        audio.removeEventListener('canplay', onReady);
+        audio.removeEventListener('loadeddata', onReady);
+        audio.removeEventListener('error', onError);
         clearTimeout(timer);
-        resolve();
+        if (this.activeWaitAbort === onAbort) {
+          this.activeWaitAbort = null;
+        }
+        resolve(result);
       };
-      const timer = window.setTimeout(done, timeoutMs);
-      audio.addEventListener('canplay', done);
-      audio.addEventListener('loadeddata', done);
-      audio.addEventListener('error', done);
+      const onReady = () => settle(isStale?.() ? 'aborted' : 'ready');
+      const onError = () => settle(isStale?.() ? 'aborted' : 'error');
+      const onAbort = () => settle('aborted');
+      const timer = window.setTimeout(
+        () => settle(isStale?.() ? 'aborted' : 'timeout'),
+        timeoutMs
+      );
+      this.activeWaitAbort = onAbort;
+      audio.addEventListener('canplay', onReady);
+      audio.addEventListener('loadeddata', onReady);
+      audio.addEventListener('error', onError);
     });
   }
 
@@ -840,17 +931,27 @@ export class AudioEngine {
         inDeck.gain.gain.linearRampToValueAtTime(1, now + 0.08);
       }
 
-      window.setTimeout(() => {
-        if (!this.activeCrossfade && this.activeDeckId !== outDeck.id) {
+      this.clearDeckPauseTimer(outDeck);
+      const timerId = window.setTimeout(() => {
+        if (
+          outDeck.pauseTimerId === timerId &&
+          !this.activeCrossfade &&
+          this.activeDeckId !== outDeck.id
+        ) {
+          outDeck.pauseTimerId = null;
           outDeck.audio.pause();
           outDeck.audio.currentTime = 0;
         }
       }, 140);
+      outDeck.pauseTimerId = timerId;
     }
   }
 
   public async playTrack(source: ResolvedTrackSource, allowCrossfade = true): Promise<void> {
+    const epoch = this.bumpPlayEpoch();
     const ctx = await this.resumeContext();
+    if (epoch !== this.playEpoch) return;
+
     const activeDeck = this.decks[this.activeDeckId];
 
     const shouldCrossfade =
@@ -863,12 +964,14 @@ export class AudioEngine {
 
     if (shouldCrossfade) {
       const manualDuration = Math.min(this.crossfadeDuration, 2.0);
-      await this.startCrossfadeTo(source, manualDuration, false, false);
+      await this.startCrossfadeTo(source, manualDuration, false, false, epoch);
       return;
     }
 
     // Immediate clean start / switch
     this.cancelCrossfade(false);
+    this.clearDeckPauseTimer(this.decks.A);
+    this.clearDeckPauseTimer(this.decks.B);
     this.invalidatePreload();
     this.isLoading = true;
     this.emitSnapshot(true);
@@ -881,10 +984,35 @@ export class AudioEngine {
       this.clearAndAnchorGain(standbyDeck.gain.gain, now, 0);
     }
 
+    const isRemote = this.isRemoteStreamUrl(source.url);
+    const timeoutMs = isRemote ? 12000 : 4500;
+    let retriedStream = false;
+
     this.loadFileIntoDeck(activeDeck, source);
-    await this.waitForCanPlay(activeDeck.audio);
+    let readyState = await this.waitForCanPlay(
+      activeDeck.audio,
+      timeoutMs,
+      () => epoch !== this.playEpoch
+    );
+    if (readyState === 'aborted' || epoch !== this.playEpoch) return;
+
+    if (readyState !== 'ready' && isRemote && source.url) {
+      retriedStream = true;
+      this.loadFileIntoDeck(activeDeck, source, this.withStreamRefresh(source.url));
+      readyState = await this.waitForCanPlay(
+        activeDeck.audio,
+        timeoutMs,
+        () => epoch !== this.playEpoch
+      );
+      if (readyState === 'aborted' || epoch !== this.playEpoch) return;
+    }
+
     activeDeck.loaded = true;
-    activeDeck.audio.currentTime = 0;
+    try {
+      activeDeck.audio.currentTime = 0;
+    } catch {
+      // ignore if stream metadata not yet seekable
+    }
 
     if (activeDeck.gain) {
       const now = ctx.currentTime;
@@ -893,14 +1021,45 @@ export class AudioEngine {
     }
 
     try {
+      this.clearDeckPauseTimer(activeDeck);
       await activeDeck.audio.play();
+      if (epoch !== this.playEpoch) return;
       this.isPlaying = true;
-    } catch {
+    } catch (err) {
+      if (epoch !== this.playEpoch) return;
+      const errName = (err as { name?: string } | null)?.name;
+      if (!retriedStream && isRemote && source.url) {
+        this.loadFileIntoDeck(activeDeck, source, this.withStreamRefresh(source.url));
+        const retryReady = await this.waitForCanPlay(
+          activeDeck.audio,
+          timeoutMs,
+          () => epoch !== this.playEpoch
+        );
+        if (retryReady === 'aborted' || epoch !== this.playEpoch) return;
+        try {
+          this.clearDeckPauseTimer(activeDeck);
+          await activeDeck.audio.play();
+          if (epoch !== this.playEpoch) return;
+          this.isPlaying = true;
+          return;
+        } catch (retryErr) {
+          if (epoch !== this.playEpoch) return;
+          const retryName = (retryErr as { name?: string } | null)?.name;
+          if (retryName === 'AbortError' && epoch !== this.playEpoch) return;
+        }
+      }
+      if (errName === 'AbortError' && epoch !== this.playEpoch) return;
       this.isPlaying = false;
-      this.callbacks.onError('Playback was blocked. Click Play again to start audio.');
+      this.callbacks.onError(
+        isRemote
+          ? 'Could not start stream. Please try again.'
+          : 'Playback was blocked. Click Play again to start audio.'
+      );
     } finally {
-      this.isLoading = false;
-      this.emitSnapshot(true);
+      if (epoch === this.playEpoch) {
+        this.isLoading = false;
+        this.emitSnapshot(true);
+      }
     }
   }
 
@@ -936,37 +1095,112 @@ export class AudioEngine {
   public async resume(): Promise<void> {
     const activeDeck = this.decks[this.activeDeckId];
     if (!activeDeck.trackId) return;
+    const epoch = this.bumpPlayEpoch();
     const ctx = await this.resumeContext();
+    if (epoch !== this.playEpoch) return;
     const now = ctx.currentTime;
+    const isRemote = this.isRemoteStreamUrl(activeDeck.sourceUrl);
 
-    try {
-      await activeDeck.audio.play();
-      if (this.activeCrossfade) {
-        const other = this.decks[this.getStandbyDeckId()];
-        if (other.trackId) {
-          void other.audio.play();
+    const recoverRemoteStream = async (): Promise<boolean> => {
+      if (!isRemote || !activeDeck.sourceUrl) return false;
+      const resumeAt = Number.isFinite(activeDeck.audio.currentTime)
+        ? activeDeck.audio.currentTime
+        : 0;
+      this.isLoading = true;
+      this.emitSnapshot(true);
+      try {
+        this.clearDeckPauseTimer(activeDeck);
+        activeDeck.audio.src = this.withStreamRefresh(activeDeck.sourceUrl);
+        activeDeck.audio.load();
+        const ready = await this.waitForCanPlay(
+          activeDeck.audio,
+          12000,
+          () => epoch !== this.playEpoch
+        );
+        if (ready !== 'ready' || epoch !== this.playEpoch) return false;
+        const dur = Number.isFinite(activeDeck.audio.duration) ? activeDeck.audio.duration : 0;
+        if (resumeAt > 0.25 && (dur <= 0 || resumeAt < dur - 0.5)) {
+          try {
+            activeDeck.audio.currentTime = resumeAt;
+          } catch {
+            // ignore seek failure on non-seekable stream
+          }
+        }
+        await activeDeck.audio.play();
+        return epoch === this.playEpoch;
+      } catch {
+        return false;
+      } finally {
+        if (epoch === this.playEpoch) {
+          this.isLoading = false;
         }
       }
-      if (this.masterGain) {
-        const target = this.muted ? 0 : perceptualVolume(this.volume);
-        this.clearAndAnchorGain(this.masterGain.gain, now, 0);
-        this.masterGain.gain.linearRampToValueAtTime(target, now + 0.015);
+    };
+
+    try {
+      if (activeDeck.audio.error && isRemote) {
+        const ok = await recoverRemoteStream();
+        if (epoch !== this.playEpoch) return;
+        this.isPlaying = ok;
+        if (!ok) {
+          this.callbacks.onError('Could not resume stream after inactivity. Please try again.');
+        }
+      } else {
+        this.clearDeckPauseTimer(activeDeck);
+        await activeDeck.audio.play();
+        if (epoch !== this.playEpoch) return;
+        this.isPlaying = true;
       }
-      this.isPlaying = true;
+
+      if (this.isPlaying) {
+        if (this.activeCrossfade) {
+          const other = this.decks[this.getStandbyDeckId()];
+          if (other.trackId) {
+            void other.audio.play().catch(() => {});
+          }
+        }
+        if (this.masterGain) {
+          const target = this.muted || this.localCastMuted ? 0 : perceptualVolume(this.volume);
+          const t = this.ctx ? this.ctx.currentTime : now;
+          this.clearAndAnchorGain(this.masterGain.gain, t, 0);
+          this.masterGain.gain.linearRampToValueAtTime(target, t + 0.015);
+        }
+      }
     } catch {
-      this.isPlaying = false;
+      if (epoch !== this.playEpoch) return;
+      if (isRemote) {
+        const ok = await recoverRemoteStream();
+        if (epoch !== this.playEpoch) return;
+        this.isPlaying = ok;
+        if (ok && this.masterGain) {
+          const target = this.muted || this.localCastMuted ? 0 : perceptualVolume(this.volume);
+          const t = this.ctx ? this.ctx.currentTime : now;
+          this.clearAndAnchorGain(this.masterGain.gain, t, 0);
+          this.masterGain.gain.linearRampToValueAtTime(target, t + 0.015);
+        } else if (!ok) {
+          this.callbacks.onError('Could not resume stream after inactivity. Please try again.');
+        }
+      } else {
+        this.isPlaying = false;
+      }
     }
-    this.emitSnapshot(true);
+    if (epoch === this.playEpoch) {
+      this.emitSnapshot(true);
+    }
   }
 
   public stop(): void {
+    this.bumpPlayEpoch();
     this.cancelCrossfade(false);
+    this.clearDeckPauseTimer(this.decks.A);
+    this.clearDeckPauseTimer(this.decks.B);
     this.invalidatePreload();
     this.decks.A.audio.pause();
     this.decks.B.audio.pause();
     this.decks.A.audio.currentTime = 0;
     this.decks.B.audio.currentTime = 0;
     this.isPlaying = false;
+    this.isLoading = false;
     this.emitSnapshot(true);
   }
 
@@ -1005,13 +1239,16 @@ export class AudioEngine {
     source: ResolvedTrackSource,
     requestedDuration: number,
     isAuto: boolean,
-    isGapless = false
+    isGapless = false,
+    manualEpoch?: number
   ): Promise<void> {
-    if (this.transitionInFlight) return;
-    this.transitionInFlight = true;
+    if (isAuto && this.transitionInFlight) return;
+    const epoch = manualEpoch ?? this.bumpPlayEpoch();
+    this.activeTransitionEpoch = epoch;
 
     try {
       const ctx = await this.resumeContext();
+      if (epoch !== this.playEpoch) return;
 
       if (this.activeCrossfade) {
         this.cancelCrossfade(true);
@@ -1022,18 +1259,45 @@ export class AudioEngine {
       const outgoingDeck = this.decks[outgoingId];
       const incomingDeck = this.decks[incomingId];
       const outgoingTrackIdBefore = outgoingDeck.trackId;
+      const isRemote = this.isRemoteStreamUrl(source.url);
+      const timeoutMs = isRemote ? 12000 : 4500;
+      let retriedStream = false;
 
-      if (incomingDeck.trackId !== source.trackId || !incomingDeck.audio.src) {
+      this.clearDeckPauseTimer(incomingDeck);
+
+      if (
+        incomingDeck.trackId !== source.trackId ||
+        !incomingDeck.audio.src ||
+        incomingDeck.audio.error !== null ||
+        (isRemote && incomingDeck.audio.readyState < 2)
+      ) {
         this.loadFileIntoDeck(incomingDeck, source);
       }
 
       // ALWAYS ensure standby deck has buffered enough frames before attempting play()
-      if (incomingDeck.audio.readyState < 2) {
-        await this.waitForCanPlay(incomingDeck.audio);
+      if (incomingDeck.audio.readyState < 2 || incomingDeck.audio.error !== null) {
+        const ready = await this.waitForCanPlay(
+          incomingDeck.audio,
+          timeoutMs,
+          () => epoch !== this.playEpoch
+        );
+        if (ready === 'aborted' || epoch !== this.playEpoch) return;
+
+        if (ready !== 'ready' && isRemote && source.url) {
+          retriedStream = true;
+          this.loadFileIntoDeck(incomingDeck, source, this.withStreamRefresh(source.url));
+          const retryReady = await this.waitForCanPlay(
+            incomingDeck.audio,
+            timeoutMs,
+            () => epoch !== this.playEpoch
+          );
+          if (retryReady === 'aborted' || epoch !== this.playEpoch) return;
+        }
       }
       incomingDeck.loaded = true;
 
       if (
+        epoch !== this.playEpoch ||
         this.activeDeckId !== outgoingId ||
         outgoingDeck.trackId !== outgoingTrackIdBefore ||
         !this.isPlaying
@@ -1041,20 +1305,56 @@ export class AudioEngine {
         return;
       }
 
+      const tryPlayIncoming = async (): Promise<boolean> => {
+        this.clearDeckPauseTimer(incomingDeck);
+        try {
+          await incomingDeck.audio.play();
+          return epoch === this.playEpoch;
+        } catch {
+          if (epoch !== this.playEpoch) return false;
+          if (!retriedStream && isRemote && source.url) {
+            retriedStream = true;
+            this.loadFileIntoDeck(incomingDeck, source, this.withStreamRefresh(source.url));
+            const retryReady = await this.waitForCanPlay(
+              incomingDeck.audio,
+              timeoutMs,
+              () => epoch !== this.playEpoch
+            );
+            if (retryReady === 'aborted' || epoch !== this.playEpoch) return false;
+            try {
+              this.clearDeckPauseTimer(incomingDeck);
+              await incomingDeck.audio.play();
+              return epoch === this.playEpoch;
+            } catch {
+              return false;
+            }
+          }
+          return false;
+        }
+      };
+
       // If outgoing deck finished while standby deck was buffering, promote cleanly without fading an ended element
       if (outgoingDeck.audio.ended) {
-        incomingDeck.audio.currentTime = 0;
+        try {
+          incomingDeck.audio.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        const ok = await tryPlayIncoming();
+        if (epoch !== this.playEpoch) return;
+        if (!ok) {
+          this.callbacks.onError(
+            isRemote
+              ? 'Could not start incoming stream. Please try again.'
+              : 'Could not start incoming track.'
+          );
+          return;
+        }
         if (this.ctx && outgoingDeck.gain) {
           this.clearAndAnchorGain(outgoingDeck.gain.gain, this.ctx.currentTime, 0);
         }
         if (this.ctx && incomingDeck.gain) {
           this.clearAndAnchorGain(incomingDeck.gain.gain, this.ctx.currentTime, 1);
-        }
-        try {
-          await incomingDeck.audio.play();
-        } catch {
-          this.callbacks.onError('Could not start incoming track.');
-          return;
         }
         this.activeDeckId = incomingId;
         this.preloadedNext = null;
@@ -1076,7 +1376,11 @@ export class AudioEngine {
         isAuto && !isGapless && this.silenceAwareCrossfade && (source.leadInSeconds ?? 0) > 0
           ? Math.min(source.leadInSeconds ?? 0, Math.max(0, inDur * 0.2))
           : 0;
-      incomingDeck.audio.currentTime = skipLeadIn;
+      try {
+        incomingDeck.audio.currentTime = skipLeadIn;
+      } catch {
+        // ignore if stream not yet seekable
+      }
 
       const outDur = Number.isFinite(outgoingDeck.audio.duration) ? outgoingDeck.audio.duration : 0;
       let effectiveDuration: number;
@@ -1099,6 +1403,17 @@ export class AudioEngine {
       }
 
       if (outgoingDeck.gain && incomingDeck.gain) {
+        const ok = await tryPlayIncoming();
+        if (epoch !== this.playEpoch) return;
+        if (!ok) {
+          this.callbacks.onError(
+            isRemote
+              ? 'Could not start incoming stream. Please try again.'
+              : 'Could not start incoming crossfade deck.'
+          );
+          return;
+        }
+
         const now = ctx.currentTime;
         const startOutGain = Math.max(0.05, this.clearAndAnchorGain(outgoingDeck.gain.gain, now));
         this.clearAndAnchorGain(incomingDeck.gain.gain, now, 0);
@@ -1108,13 +1423,6 @@ export class AudioEngine {
           for (let i = 0; i < fadeOut.length; i++) {
             fadeOut[i] *= startOutGain;
           }
-        }
-
-        try {
-          await incomingDeck.audio.play();
-        } catch {
-          this.callbacks.onError('Could not start incoming crossfade deck.');
-          return;
         }
 
         const startAt = ctx.currentTime + 0.01;
@@ -1137,6 +1445,7 @@ export class AudioEngine {
           this.callbacks.onAutoAdvanceCommitted(source.trackId, source.queueUid);
         }
 
+        this.clearDeckPauseTimer(outgoingDeck);
         const timerId = window.setTimeout(() => {
           outgoingDeck.audio.pause();
           outgoingDeck.audio.currentTime = 0;
@@ -1163,7 +1472,9 @@ export class AudioEngine {
         this.emitSnapshot(true);
       }
     } finally {
-      this.transitionInFlight = false;
+      if (this.activeTransitionEpoch === epoch) {
+        this.activeTransitionEpoch = null;
+      }
     }
   }
 
@@ -1376,7 +1687,10 @@ export class AudioEngine {
       clearInterval(this.monitorIntervalId);
       this.monitorIntervalId = null;
     }
+    this.bumpPlayEpoch();
     this.cancelCrossfade(false);
+    this.clearDeckPauseTimer(this.decks.A);
+    this.clearDeckPauseTimer(this.decks.B);
     void this.setLiveCastOutput(false);
     this.revokeDeckUrl(this.decks.A);
     this.revokeDeckUrl(this.decks.B);

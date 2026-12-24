@@ -1506,23 +1506,47 @@ export function createTidarrBridge({
         return cached.url;
       }
     }
-    const signRes = await fetchTidarrJson(`/api/stream/sign/${encodeURIComponent(id)}`, 3000);
-    if (!signRes.ok) {
-      const err = new Error(`Tidarr /api/stream/sign returned HTTP ${signRes.status}.`);
-      err.statusCode = 502;
-      throw err;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const signRes = await fetchTidarrJson(`/api/stream/sign/${encodeURIComponent(id)}`, 8000);
+        if (!signRes.ok) {
+          const err = new Error(`Tidarr /api/stream/sign returned HTTP ${signRes.status}.`);
+          err.statusCode = 502;
+          if (attempt === 0 && signRes.status >= 500) {
+            lastErr = err;
+            await new Promise((r) => setTimeout(r, 250));
+            continue;
+          }
+          throw err;
+        }
+        const signedUrl = signRes.json?.url ? String(signRes.json.url) : '';
+        if (!signedUrl.startsWith('/api/stream/play/')) {
+          const err = new Error('Tidarr did not return a valid signed stream URL.');
+          err.statusCode = 502;
+          throw err;
+        }
+        signedStreamCache.set(id, {
+          url: signedUrl,
+          expiresAt: Date.now() + SIGNED_STREAM_CACHE_TTL_MS,
+        });
+        return signedUrl;
+      } catch (err) {
+        lastErr = err;
+        signedStreamCache.delete(id);
+        if (attempt === 0 && err?.statusCode !== 502) {
+          await new Promise((r) => setTimeout(r, 250));
+          continue;
+        }
+        if (attempt === 0 && /HTTP 5\d\d/.test(String(err?.message || ''))) {
+          await new Promise((r) => setTimeout(r, 250));
+          continue;
+        }
+        break;
+      }
     }
-    const signedUrl = signRes.json?.url ? String(signRes.json.url) : '';
-    if (!signedUrl.startsWith('/api/stream/play/')) {
-      const err = new Error('Tidarr did not return a valid signed stream URL.');
-      err.statusCode = 502;
-      throw err;
-    }
-    signedStreamCache.set(id, {
-      url: signedUrl,
-      expiresAt: Date.now() + SIGNED_STREAM_CACHE_TTL_MS,
-    });
-    return signedUrl;
+    signedStreamCache.delete(id);
+    throw lastErr || new Error('Failed to sign stream URL.');
   }
 
   async function startDownloadJob({ track, mode = 'queue', quality, forceDownload = false }) {
@@ -1864,9 +1888,14 @@ export function createTidarrBridge({
       }
     }
 
+    const forceRefresh = url.searchParams.get('refresh') === '1';
+    if (forceRefresh) {
+      signedStreamCache.delete(tidalId);
+    }
+
     let signedUrl;
     try {
-      signedUrl = await getOrSignStreamUrl(tidalId, false);
+      signedUrl = await getOrSignStreamUrl(tidalId, forceRefresh);
     } catch (err) {
       sendJson(res, err?.statusCode || 502, {
         error: err?.message || `Tidarr is not reachable at ${config.tidarrUrl}.`,
@@ -1874,37 +1903,68 @@ export function createTidarrBridge({
       return;
     }
 
-    const upstreamUrl = `${config.tidarrUrl}${signedUrl}`;
     const headers = getAuthHeaders();
     if (req.headers.range) {
       headers.Range = req.headers.range;
     }
 
-    const controller = new AbortController();
+    const RETRYABLE_STATUSES = new Set([401, 403, 404, 410, 500, 502, 503, 504]);
+    let clientClosed = false;
+    let activeController = null;
+    let activeNodeStream = null;
+
     const onResponseClose = () => {
       if (!res.writableEnded) {
-        controller.abort();
+        clientClosed = true;
+        activeController?.abort();
+        activeNodeStream?.destroy();
       }
     };
     res.on('close', onResponseClose);
 
-    try {
-      let upstream = await fetch(upstreamUrl, {
-        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
-        headers,
-        signal: controller.signal,
-      });
-
-      // Retry once with a fresh signature if the cached URL expired or was rejected
-      if (upstream.status === 401 || upstream.status === 403 || upstream.status === 410) {
-        upstream.body?.cancel?.().catch(() => {});
-        signedStreamCache.delete(tidalId);
-        const freshUrl = await getOrSignStreamUrl(tidalId, true);
-        upstream = await fetch(`${config.tidarrUrl}${freshUrl}`, {
+    const fetchUpstreamWithConnectTimeout = async (targetUrl) => {
+      const attemptController = new AbortController();
+      activeController = attemptController;
+      const connectTimer = setTimeout(() => {
+        attemptController.abort(new Error('Upstream connect timeout'));
+      }, 15_000);
+      try {
+        return await fetch(targetUrl, {
           method: req.method === 'HEAD' ? 'HEAD' : 'GET',
           headers,
-          signal: controller.signal,
+          signal: attemptController.signal,
         });
+      } finally {
+        clearTimeout(connectTimer);
+      }
+    };
+
+    try {
+      let upstream = null;
+      let firstErr = null;
+      try {
+        upstream = await fetchUpstreamWithConnectTimeout(`${config.tidarrUrl}${signedUrl}`);
+      } catch (err) {
+        if (clientClosed) return;
+        firstErr = err;
+      }
+
+      // Retry once with a fresh signature if the cached URL expired, hit a 5xx/404, or an idle socket reset
+      if (!clientClosed && (!upstream || RETRYABLE_STATUSES.has(upstream.status))) {
+        upstream?.body?.cancel?.().catch(() => {});
+        signedStreamCache.delete(tidalId);
+        try {
+          const freshUrl = await getOrSignStreamUrl(tidalId, true);
+          if (clientClosed) return;
+          upstream = await fetchUpstreamWithConnectTimeout(`${config.tidarrUrl}${freshUrl}`);
+        } catch (retryErr) {
+          if (clientClosed) return;
+          throw retryErr || firstErr;
+        }
+      }
+
+      if (!upstream) {
+        throw firstErr || new Error('Upstream stream request failed.');
       }
 
       const respHeaders = {
@@ -1922,22 +1982,21 @@ export function createTidarrBridge({
         return;
       }
       const nodeStream = Readable.fromWeb(upstream.body);
+      activeNodeStream = nodeStream;
       nodeStream.on('error', () => {
         if (!res.writableEnded) res.end();
       });
-      res.on('close', () => {
-        if (!res.writableEnded) {
-          controller.abort();
-          nodeStream.destroy();
-        }
-      });
       nodeStream.pipe(res);
     } catch {
-      if (res.writableEnded || res.destroyed) return;
+      if (res.writableEnded || res.destroyed || clientClosed) return;
       if (!res.headersSent) {
         sendJson(res, 502, { error: 'Stream proxy failed.' });
       } else {
         res.end();
+      }
+    } finally {
+      if (res.writableEnded || res.destroyed) {
+        res.off('close', onResponseClose);
       }
     }
   }
