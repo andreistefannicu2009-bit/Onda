@@ -1,0 +1,189 @@
+/* Onda Design System — Precision Machined Hardware Studio Deck (Dark & Light) */
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Core anodized gunmetal palette */
+  --chassis: #14171d;
+  --plate: #191d25;
+  --deck-well: #0d1015;
+  --ink: #eceff4;
+  --ink-muted: #8e98aa;
+  --signal: #2b5eff;
+  --signal-text: #749bff;
+  --xfade-amber: #e6952e;
+
+  /* Derived hardware tones */
+  --surface-raised: #202530;
+  --surface-active: #2a303d;
+  --surface-hover: #242a35;
+  --surface-hover-strong: rgba(255, 255, 255, 0.1);
+  --input-bg: #12161d;
+  --well-subtle: rgba(255, 255, 255, 0.025);
+  --queue-item-bg: rgba(255, 255, 255, 0.035);
+  --row-divider: rgba(255, 255, 255, 0.055);
+  --grip-color: rgba(236, 239, 244, 0.24);
+  --slider-track: rgba(255, 255, 255, 0.16);
+  --slider-thumb: #eceff4;
+  --slider-thumb-ring: #202530;
+  --hairline: rgba(255, 255, 255, 0.085);
+  --hairline-strong: rgba(255, 255, 255, 0.17);
+  --inset-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), inset 0 -1px 0 rgba(0, 0, 0, 0.28);
+  --card-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  --deck-surface: #171b23;
+  --deck-border: rgba(255, 255, 255, 0.08);
+  --deck-ink: #f2f4f8;
+  --deck-ink-muted: #919bb0;
+  --deck-well-border: rgba(255, 255, 255, 0.065);
+  --deck-well-shadow: inset 0 2px 12px rgba(0, 0, 0, 0.65), 0 1px 0 rgba(255, 255, 255, 0.05);
+  --signal-soft: rgba(43, 94, 255, 0.16);
+  --signal-ring: rgba(43, 94, 255, 0.42);
+  --amber-soft: rgba(230, 149, 46, 0.18);
+  --danger: #e25757;
+  --lossless-green: #38c985;
+  --lossless-text: #56dca0;
+  --brand-mark-bg: #0d1015;
+  --brand-mark-border: rgba(255, 255, 255, 0.12);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
+
+  /* Typography */
+  --font-ui: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Radii & Spacing */
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-pill: 999px;
+
+  /* Layout */
+  --sidebar-w: 244px;
+  --queue-w: 320px;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* Core machined aluminum palette */
+  --chassis: #e7e9ed;
+  --plate: #dcdfe6;
+  --deck-well: #1c1f26;
+  --ink: #161920;
+  --ink-muted: #5c6370;
+  --signal: #1f51ff;
+  --signal-text: #1f51ff;
+  --xfade-amber: #e08a1e;
+
+  /* Derived hardware tones */
+  --surface-raised: #f1f3f6;
+  --surface-active: #ffffff;
+  --surface-hover: #e2e5ec;
+  --surface-hover-strong: rgba(22, 25, 32, 0.08);
+  --input-bg: #ffffff;
+  --well-subtle: rgba(255, 255, 255, 0.36);
+  --queue-item-bg: rgba(255, 255, 255, 0.35);
+  --row-divider: rgba(22, 25, 32, 0.06);
+  --grip-color: rgba(22, 25, 32, 0.28);
+  --slider-track: rgba(22, 25, 32, 0.16);
+  --slider-thumb: #161920;
+  --slider-thumb-ring: #ffffff;
+  --hairline: rgba(22, 25, 32, 0.11);
+  --hairline-strong: rgba(22, 25, 32, 0.2);
+  --inset-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), inset 0 -1px 0 rgba(22, 25, 32, 0.06);
+  --card-active-shadow: 0 1px 2px rgba(22, 25, 32, 0.06);
+  --deck-surface: #252932;
+  --deck-border: rgba(255, 255, 255, 0.08);
+  --deck-ink: #f2f4f8;
+  --deck-ink-muted: #98a1b2;
+  --deck-well-border: rgba(0, 0, 0, 0.3);
+  --deck-well-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.42), 0 1px 0 rgba(255, 255, 255, 0.8);
+  --signal-soft: rgba(31, 81, 255, 0.12);
+  --signal-ring: rgba(31, 81, 255, 0.35);
+  --amber-soft: rgba(224, 138, 30, 0.18);
+  --danger: #c63636;
+  --lossless-green: #2fb376;
+  --lossless-text: #1f7a4f;
+  --brand-mark-bg: #1c1f26;
+  --brand-mark-border: rgba(255, 255, 255, 0.1);
+  --scrollbar-thumb: rgba(22, 25, 32, 0.16);
+  --scrollbar-thumb-hover: rgba(22, 25, 32, 0.28);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--chassis);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+}
+
+button:focus-visible,
+input:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: 2px;
+}
+
+.mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

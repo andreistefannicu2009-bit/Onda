@@ -1,0 +1,29 @@
+# Dependencies & caches
+node_modules/
+.vite/
+*.tsbuildinfo
+
+# Build & packaging outputs
+dist/
+release/
+
+# Runtime user config, library indexes, lyrics cache & local taste profile
+*.config.json
+*.index.json
+onda-taste.json
+onda-lyrics-cache.json
+*.tmp
+
+# Internal developer notes
+HANDOFF.md
+
+# Environment & logs
+.env
+.env.*
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS clutter
+.DS_Store
+Thumbs.db
